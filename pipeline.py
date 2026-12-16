@@ -360,8 +360,8 @@ def refresh(path: Path, work: Path) -> dict[str, int]:
     report.unlink()
 
     if counts.get("errors"):
-        print(f"  {counts['errors']:,} tiles failed to transfer; the archive keeps "
-              f"its old date so the next run re-checks them", file=sys.stderr)
+        print(f"  {counts['errors']:,} tiles failed to transfer; the next run "
+              f"re-checks them from the date before they failed", file=sys.stderr)
     if counts.get("updated", 0) + counts.get("removed", 0):
         counts["revision"] = bump_revision(path)
     # stdlib only, so it runs under this interpreter rather than a second uv env
