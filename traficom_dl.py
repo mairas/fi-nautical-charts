@@ -321,7 +321,12 @@ def finish_run(con):
     """What only a finished run can state about the archive."""
     stamp_zoom_range(con)
     flush_editions(con)
-    set_meta(con, "downloaded", datetime.date.today().isoformat())
+    # The refresh baseline, so it has to be a date every held tile was checked
+    # on. A first download checked them all; a later run re-checks none it
+    # already holds (coverage and full skip them, mask and fill keep what is
+    # stored), so after the first only refresh moves it.
+    if not get_meta(con, "downloaded"):
+        set_meta(con, "downloaded", datetime.date.today().isoformat())
 
 
 def parse_limits(layer):
