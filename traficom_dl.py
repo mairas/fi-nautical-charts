@@ -609,9 +609,18 @@ def retry_errors(con, src, concurrency, rounds=3):
                 continue
             con.execute("DELETE FROM _errors WHERE z=? AND x=? AND y=?", (z, x, y))
             con.execute("INSERT OR IGNORE INTO _fetched (z, x, y) VALUES (?,?,?)", (z, x, y))
+            # A row for a tile the archive already holds is one a refresh
+            # failed on, and clearing it drops the only record that the stored
+            # bytes are stale. So the answer is applied as refresh would: a new
+            # edition replaces the tile, a withdrawn one removes it.
             if status == "ok":
-                store_tile(con, z, x, y, data)
+                con.execute("INSERT OR REPLACE INTO tiles "
+                            "(zoom_level, tile_column, tile_row, tile_data) VALUES (?,?,?,?)",
+                            (z, x, (1 << z) - 1 - y, sqlite3.Binary(data)))
                 recovered += 1
+            elif status == "empty":
+                con.execute("DELETE FROM tiles WHERE zoom_level=? AND tile_column=? "
+                            "AND tile_row=?", (z, x, (1 << z) - 1 - y))
         con.commit()
     return recovered
 

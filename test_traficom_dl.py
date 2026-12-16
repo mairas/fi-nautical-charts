@@ -350,6 +350,57 @@ def test_an_errors_table_from_before_dates_is_brought_forward(
     assert carried_dates(archive) == {(8, 147, 73): "2026-09-01"}
 
 
+def replay(monkeypatch, con, answer):
+    """Run the `_errors` replay that --repair and a resumed download start with."""
+    monkeypatch.setattr(traficom_dl, "fetch",
+                        lambda src, z, x, y, ims=None: (x, y, answer, b"new"))
+    src = traficom_dl.parse_source("wmts", "Yleiskartat 250k public")
+    traficom_dl.init_db(con, src, "full")
+    return traficom_dl.retry_errors(con, src, concurrency=1)
+
+
+def test_a_replayed_carried_tile_takes_the_new_edition(monkeypatch, archive):
+    """The replay asks with no If-Modified-Since, so an answer is the tile as
+    it is now. For a tile the archive holds, the row was the only record that
+    its new edition never arrived: clearing it while keeping the old bytes
+    leaves the tile stale, and the next refresh asks it from past its edition."""
+    con = make_archive(archive, [(8, 147, 73)], downloaded="2026-11-01")
+    carry(con, [(8, 147, 73)], since="2026-09-01")
+    replay(monkeypatch, con, "ok")
+
+    assert errors_in(archive) == []
+    con = sqlite3.connect(archive)
+    assert con.execute("SELECT tile_data FROM tiles").fetchone()[0] == b"new"
+
+
+def test_a_replayed_carried_tile_that_was_withdrawn_is_removed(
+        monkeypatch, archive):
+    """Kept with its row cleared, the withdrawn tile would be asked by the next
+    refresh from a date past the withdrawal, answer 304 and stay for good."""
+    con = make_archive(archive, [(8, 147, 73)], downloaded="2026-11-01")
+    carry(con, [(8, 147, 73)], since="2026-09-01")
+    replay(monkeypatch, con, "empty")
+
+    assert errors_in(archive) == []
+    asked = {}
+    run_refresh(monkeypatch, sqlite3.connect(archive), {}, asked=asked)
+    assert asked == {}
+
+
+def test_a_replayed_tile_the_archive_lacks_is_recovered(monkeypatch, archive):
+    """The rows the download modes and --repair record themselves: tiles that
+    never arrived. Fetched whole, as they always were."""
+    con = make_archive(archive, [], downloaded="2026-11-01")
+    carry(con, [(8, 147, 73)])
+    recovered = replay(monkeypatch, con, "ok")
+
+    assert recovered == 1
+    assert errors_in(archive) == []
+    con = sqlite3.connect(archive)
+    assert con.execute("SELECT zoom_level, tile_column, tile_row, tile_data "
+                       "FROM tiles").fetchall() == [(8, 147, 255 - 73, b"new")]
+
+
 def test_a_reseded_tile_is_stored_and_counted(monkeypatch, archive):
     con = make_archive(archive, [(8, 147, 73)])
     counts = run_refresh(monkeypatch, con, {(147, 73): "ok"})
