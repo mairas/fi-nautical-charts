@@ -401,6 +401,34 @@ def test_a_replayed_tile_the_archive_lacks_is_recovered(monkeypatch, archive):
                        "FROM tiles").fetchall() == [(8, 147, 255 - 73, b"new")]
 
 
+def test_a_replayed_tile_moves_the_edition_date(monkeypatch, archive):
+    """A tile the replay replaces is a new edition, and `source_updated` is
+    what tells the pipeline the published set is out of date. Kept only in
+    memory, the edition is gone when the process exits and the set is never
+    rebuilt with the tile."""
+    monkeypatch.setattr(traficom_dl, "_editions", {"newest": None, "oldest": None})
+    con = make_archive(archive, [(8, 147, 73)], downloaded="2026-11-01")
+    con.execute("INSERT INTO metadata VALUES ('source_updated', '2026-06-02')")
+    con.execute("INSERT INTO metadata VALUES ('source_updated_oldest', '2026-06-02')")
+    carry(con, [(8, 147, 73)], since="2026-09-01")
+    con.commit()
+
+    def fetch(src, z, x, y, ims=None):
+        # a cached tile, served long after it was made: an edition, not a render
+        traficom_dl.note_edition({"Last-Modified": "Thu, 15 Oct 2026 08:00:00 GMT",
+                                  "Date": "Tue, 01 Dec 2026 10:00:00 GMT"})
+        return (x, y, "ok", b"new")
+
+    monkeypatch.setattr(traficom_dl, "fetch", fetch)
+    src = traficom_dl.parse_source("wmts", "Yleiskartat 250k public")
+    traficom_dl.init_db(con, src, "full")
+    traficom_dl.retry_errors(con, src, concurrency=1)
+    con.close()
+
+    con = sqlite3.connect(archive)
+    assert traficom_dl.get_meta(con, "source_updated") == "2026-10-15"
+
+
 def test_a_download_run_does_not_move_an_existing_watermark(monkeypatch, archive):
     """No download mode re-checks a tile the archive already holds -- coverage
     and full skip them, mask and fill keep what is stored -- so the end of a

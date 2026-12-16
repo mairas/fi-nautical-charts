@@ -626,6 +626,9 @@ def retry_errors(con, src, concurrency, rounds=3):
             elif status == "empty":
                 con.execute("DELETE FROM tiles WHERE zoom_level=? AND tile_column=? "
                             "AND tile_row=?", (z, x, (1 << z) - 1 - y))
+        # with the tiles it dates: --repair, and a download re-run that finds
+        # nothing left to fetch, end without reaching finish_run
+        flush_editions(con)
         con.commit()
     return recovered
 
