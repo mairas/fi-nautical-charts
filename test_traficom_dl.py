@@ -9,6 +9,7 @@ checked at all.
 """
 
 import argparse
+import datetime
 import sqlite3
 import types
 
@@ -37,22 +38,48 @@ def make_archive(path, tiles, downloaded="2026-08-10"):
     return con
 
 
+def carry(con, tiles, since=None):
+    """Leave tiles in `_errors` as an earlier refresh would have, with the date
+    their re-check has to start from when one was recorded."""
+    con.executemany("INSERT INTO _errors VALUES (?,?,?)", tiles)
+    if since:
+        con.execute("INSERT INTO metadata VALUES ('refresh_errors_since', ?)", (since,))
+    con.commit()
+
+
+def errors_in(path):
+    con = sqlite3.connect(path)
+    return sorted(con.execute("SELECT z, x, y FROM _errors"))
+
+
+# If-Modified-Since asks "changed after", so a sweep from a date asks from the
+# day after it. Spelled out rather than computed, so a test cannot agree with
+# the code by sharing its arithmetic.
+FROM_SEP_1 = "Wed, 02 Sep 2026 00:00:00 +0000"
+FROM_NOV_1 = "Mon, 02 Nov 2026 00:00:00 +0000"
+
+
 @pytest.fixture
 def archive(tmp_path):
     return tmp_path / "fi-yleiskartat250k-2026-06-02.mbtiles"
 
 
-def run_refresh(monkeypatch, con, answers, z=8):
+def run_refresh(monkeypatch, con, answers, z=8, asked=None):
     """Drive one zoom of refresh with the server's answers decided by the test.
 
     `fetch` is the module's one call site for asking the server anything, and it
     is the only seam stubbed here: which tiles get asked about is what refresh
     decides, so a test that supplied the candidates too could not see it decide
     wrongly. Nothing reaches the network, and the loop under test is the real
-    one.
+    one. `asked`, when given, records the If-Modified-Since each tile was
+    asked with.
     """
-    monkeypatch.setattr(traficom_dl, "fetch",
-                        lambda src, z, x, y, ims=None: (x, y, answers[(x, y)], b"new"))
+    def fetch(src, z, x, y, ims=None):
+        if asked is not None:
+            asked[(x, y)] = ims
+        return (x, y, answers[(x, y)], b"new")
+
+    monkeypatch.setattr(traficom_dl, "fetch", fetch)
     args = argparse.Namespace(mode="full", full_until=None, concurrency=1)
     src = traficom_dl.parse_source("wmts", "Yleiskartat 250k public")
     # No limits: a refresh reads them only to clamp a --bbox, and asking for the
@@ -133,17 +160,140 @@ def test_a_sweep_that_found_nothing_new_still_advances_the_watermark(
     assert traficom_dl.get_meta(con, "downloaded") != "2026-08-10"
 
 
-def test_a_genuine_failure_is_still_a_failure(monkeypatch, archive):
-    """The counting change must not swallow the case the counter was written
-    for: a tile whose new edition did not transfer stays on the repair list and
-    holds the watermark back."""
-    con = make_archive(archive, [(8, 147, 73)], downloaded="2026-08-10")
+def test_a_failure_is_carried_and_the_watermark_still_advances(
+        monkeypatch, archive):
+    """A tile whose new edition did not transfer stays on the list, and the
+    date its re-check has to start from is kept beside it. The watermark moves
+    anyway: holding it back for a few failures out of hundreds of thousands
+    makes every later run re-transfer everything reseded since, and a sweep
+    that size is never free of transient failures."""
+    con = make_archive(archive, [(8, 147, 73), (8, 148, 73)], downloaded="2026-11-01")
+    counts = run_refresh(monkeypatch, con, {(147, 73): "ok", (148, 73): "err"})
+
+    assert counts["errors"] == 1
+    assert errors_in(archive) == [(8, 148, 73)]
+    con = sqlite3.connect(archive)
+    assert traficom_dl.get_meta(con, "downloaded") == datetime.date.today().isoformat()
+    assert traficom_dl.get_meta(con, "refresh_errors_since") == "2026-11-01"
+
+
+def test_a_carried_tile_is_asked_from_before_it_failed(monkeypatch, archive):
+    """The tile failed in a sweep from September 1. Asking it from November
+    would get a 304 for an edition reseded in October that it never received,
+    and it would stay stale with nothing left to say so."""
+    con = make_archive(archive, [(8, 147, 73), (8, 148, 73)], downloaded="2026-11-01")
+    carry(con, [(8, 147, 73)], since="2026-09-01")
+    asked = {}
+    run_refresh(monkeypatch, con, {(147, 73): "notmodified", (148, 73): "notmodified"},
+                asked=asked)
+
+    assert asked == {(147, 73): FROM_SEP_1, (148, 73): FROM_NOV_1}
+
+
+def test_a_carried_tile_with_no_recorded_date_is_asked_from_the_watermark(
+        monkeypatch, archive):
+    """An archive whose failures held the watermark back has no date beside
+    them; the watermark is the date they failed from."""
+    con = make_archive(archive, [(8, 147, 73)], downloaded="2026-09-01")
+    carry(con, [(8, 147, 73)])
+    asked = {}
+    run_refresh(monkeypatch, con, {(147, 73): "notmodified"}, asked=asked)
+
+    assert asked == {(147, 73): FROM_SEP_1}
+
+
+@pytest.mark.parametrize("answer", ["notmodified", "ok", "empty"])
+def test_a_carried_tile_that_answers_leaves_the_list(monkeypatch, archive, answer):
+    """Any answer settles the tile. A row left behind would be asked from its
+    old date forever, and would hold the recorded date back for every tile that
+    fails after it."""
+    con = make_archive(archive, [(8, 147, 73)], downloaded="2026-11-01")
+    carry(con, [(8, 147, 73)], since="2026-09-01")
+    run_refresh(monkeypatch, con, {(147, 73): answer})
+
+    assert errors_in(archive) == []
+    con = sqlite3.connect(archive)
+    assert traficom_dl.get_meta(con, "refresh_errors_since") is None
+
+
+def test_a_carried_tile_that_fails_again_keeps_its_date(monkeypatch, archive):
+    con = make_archive(archive, [(8, 147, 73)], downloaded="2026-11-01")
+    carry(con, [(8, 147, 73)], since="2026-09-01")
     counts = run_refresh(monkeypatch, con, {(147, 73): "err"})
 
     assert counts["errors"] == 1
+    assert errors_in(archive) == [(8, 147, 73)]
     con = sqlite3.connect(archive)
-    assert con.execute("SELECT count(*) FROM _errors").fetchone()[0] == 1
-    assert traficom_dl.get_meta(con, "downloaded") == "2026-08-10"
+    assert traficom_dl.get_meta(con, "refresh_errors_since") == "2026-09-01"
+    assert traficom_dl.get_meta(con, "downloaded") == datetime.date.today().isoformat()
+
+
+def test_a_new_failure_beside_a_cleared_one_is_not_asked_too_late(
+        monkeypatch, archive):
+    """One date covers every carried tile, so a tile that failed in this sweep
+    shares it with ones carried from earlier. Whatever it becomes, it must not
+    be later than this sweep's own: a few tiles asked from too early a date
+    cost a transfer each, one asked too late stays stale for good."""
+    con = make_archive(archive, [(8, 147, 73), (8, 148, 73)], downloaded="2026-11-01")
+    carry(con, [(8, 147, 73)], since="2026-09-01")
+    run_refresh(monkeypatch, con, {(147, 73): "notmodified", (148, 73): "err"})
+
+    assert errors_in(archive) == [(8, 148, 73)]
+    con = sqlite3.connect(archive)
+    assert traficom_dl.get_meta(con, "refresh_errors_since") <= "2026-11-01"
+
+
+def test_a_row_for_a_tile_the_archive_lacks_is_left_for_repair(
+        monkeypatch, archive):
+    """A failed tile the archive never got belongs to `--repair`, which
+    fetches it whole. Refresh only re-checks what is held; asking about it here
+    would make refresh a downloader of new coverage by the back door."""
+    con = make_archive(archive, [(8, 147, 73)], downloaded="2026-11-01")
+    carry(con, [(8, 150, 73)], since="2026-09-01")
+    asked = {}
+    run_refresh(monkeypatch, con, {(147, 73): "notmodified"}, asked=asked)
+
+    assert list(asked) == [(147, 73)]
+    assert errors_in(archive) == [(8, 150, 73)]
+    # and it carries no date: refresh will never ask about it to clear one
+    con = sqlite3.connect(archive)
+    assert traficom_dl.get_meta(con, "refresh_errors_since") is None
+
+
+def test_a_leftover_date_with_nothing_carried_is_ignored(monkeypatch, archive):
+    """`--repair` empties `_errors` without knowing about the date. Applied to
+    a later, unrelated failure, it would make that tile re-check from a date it
+    has nothing to do with."""
+    con = make_archive(archive, [(8, 147, 73)], downloaded="2026-11-01")
+    con.execute("INSERT INTO metadata VALUES ('refresh_errors_since', '2026-06-01')")
+    con.commit()
+    asked = {}
+    run_refresh(monkeypatch, con, {(147, 73): "err"}, asked=asked)
+
+    assert asked == {(147, 73): FROM_NOV_1}
+    con = sqlite3.connect(archive)
+    assert traficom_dl.get_meta(con, "refresh_errors_since") == "2026-11-01"
+
+
+def test_a_month_of_total_failure_costs_a_recheck_not_a_download(
+        monkeypatch, archive):
+    """Every tile failing advances the watermark too, so the next run has to
+    ask every one of them from the old date. Asked from the new one they would
+    all answer 304 over editions they never received."""
+    tiles = [(8, 147, 73), (8, 148, 73)]
+    con = make_archive(archive, tiles, downloaded="2026-11-01")
+    run_refresh(monkeypatch, con, {(147, 73): "err", (148, 73): "err"})
+
+    assert errors_in(archive) == tiles
+    con = sqlite3.connect(archive)
+    assert traficom_dl.get_meta(con, "downloaded") == datetime.date.today().isoformat()
+    assert traficom_dl.get_meta(con, "refresh_errors_since") == "2026-11-01"
+
+    asked = {}
+    run_refresh(monkeypatch, con, {(147, 73): "notmodified", (148, 73): "notmodified"},
+                asked=asked)
+    assert asked == {(147, 73): FROM_NOV_1, (148, 73): FROM_NOV_1}
+    assert errors_in(archive) == []
 
 
 def test_a_reseded_tile_is_stored_and_counted(monkeypatch, archive):
@@ -186,3 +336,29 @@ def test_a_bbox_still_narrows_a_refresh(monkeypatch, archive):
                         bbox=bbox, zooms=[8])
 
     assert asked == [(147, 73)]
+
+
+def test_a_bbox_refresh_keeps_the_carried_tiles_outside_it(monkeypatch, archive):
+    """A refresh narrowed to an area never asks about carried tiles outside it,
+    so they stay carried and the date they need stays with them, even when the
+    only carried tile inside the area cleared."""
+    con = make_archive(archive, [(8, 147, 73), (8, 200, 73)], downloaded="2026-11-01")
+    carry(con, [(8, 147, 73), (8, 200, 73)], since="2026-09-01")
+    asked = {}
+
+    def fetch(src, z, x, y, ims=None):
+        asked[(x, y)] = ims
+        return (x, y, "notmodified", b"")
+
+    monkeypatch.setattr(traficom_dl, "fetch", fetch)
+    src = traficom_dl.parse_source("wmts", "Yleiskartat 250k public")
+    args = argparse.Namespace(mode="full", full_until=None, concurrency=1)
+    bbox = (traficom_dl.x2lon(147, 8), traficom_dl.y2lat(74, 8),
+            traficom_dl.x2lon(148, 8), traficom_dl.y2lat(73, 8))
+    traficom_dl.refresh(con, args, src, limits={8: (0, 255, 0, 255)},
+                        bbox=bbox, zooms=[8])
+
+    assert asked == {(147, 73): FROM_SEP_1}
+    assert errors_in(archive) == [(8, 200, 73)]
+    con = sqlite3.connect(archive)
+    assert traficom_dl.get_meta(con, "refresh_errors_since") == "2026-09-01"
