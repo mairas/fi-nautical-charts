@@ -308,11 +308,12 @@ def test_each_failure_is_asked_from_its_own_sweep_as_failures_move(
 def test_carried_tiles_at_two_zooms_are_settled_apart(monkeypatch, archive):
     """The same column and row at two zooms are two tiles, each with its own
     date. The carried rows in use are all at the deepest zoom, so a mix-up
-    between levels would show nowhere else."""
+    between levels would show nowhere else. The shallower one fails, so a clear
+    that ignored the zoom would take its row with the deeper one's."""
     con = make_archive(archive, [(8, 147, 73), (9, 147, 73)], downloaded="2026-11-01")
     carry(con, [(8, 147, 73)], since="2026-09-01")
     carry(con, [(9, 147, 73)], since="2026-10-01")
-    answers = {(8, 147, 73): "notmodified", (9, 147, 73): "err"}
+    answers = {(8, 147, 73): "err", (9, 147, 73): "notmodified"}
     asked = {}
 
     def fetch(src, z, x, y, ims=None):
@@ -325,7 +326,7 @@ def test_carried_tiles_at_two_zooms_are_settled_apart(monkeypatch, archive):
     traficom_dl.refresh(con, args, src, limits=None, bbox=None, zooms=[8, 9])
 
     assert asked == {(8, 147, 73): FROM_SEP_1, (9, 147, 73): FROM_OCT_1}
-    assert carried_dates(archive) == {(9, 147, 73): "2026-10-01"}
+    assert carried_dates(archive) == {(8, 147, 73): "2026-09-01"}
 
 
 def test_an_errors_table_from_before_dates_is_brought_forward(
@@ -382,6 +383,8 @@ def test_a_replayed_carried_tile_that_was_withdrawn_is_removed(
     replay(monkeypatch, con, "empty")
 
     assert errors_in(archive) == []
+    assert sqlite3.connect(archive).execute(
+        "SELECT count(*) FROM tiles").fetchone()[0] == 0
     asked = {}
     run_refresh(monkeypatch, sqlite3.connect(archive), {}, asked=asked)
     assert asked == {}
