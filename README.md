@@ -494,8 +494,10 @@ Keep a set current without re-downloading it:
 
 `refresh` walks the existing coverage with `If-Modified-Since` = the day after
 the last download: unchanged tiles return 304 (cheap), only reseded tiles
-transfer data. New chart *areas* (coverage that didn't exist before) need a
-fresh `dl` run.
+transfer data. A tile that fails stays in `_errors` and the next refresh asks it
+from the date before it failed, so a few failures do not hold the whole
+archive's baseline back. New chart *areas* (coverage that didn't exist before)
+need a fresh `dl` run.
 
 Files are named `<country>-<layer>-<newest-edition-date>.mbtiles`.
 
