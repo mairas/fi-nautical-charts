@@ -500,7 +500,11 @@ def init_db(con, src, mode):
     con.execute("CREATE TABLE IF NOT EXISTS _fetched "
                 "(z INTEGER, x INTEGER, y INTEGER, PRIMARY KEY (z, x, y))")
     con.execute("CREATE TABLE IF NOT EXISTS _errors "
-                "(z INTEGER, x INTEGER, y INTEGER, PRIMARY KEY (z, x, y))")
+                "(z INTEGER, x INTEGER, y INTEGER, since TEXT, PRIMARY KEY (z, x, y))")
+    # `since` is the date refresh re-checks a failed tile from. Archives that
+    # recorded failures before it existed have the table without it.
+    if "since" not in {c[1] for c in con.execute("PRAGMA table_info(_errors)")}:
+        con.execute("ALTER TABLE _errors ADD COLUMN since TEXT")
     con.execute("CREATE TABLE IF NOT EXISTS _coverage "
                 "(x INTEGER, y INTEGER, PRIMARY KEY (x, y))")
     for k, v in {"name": layer, "format": "png", "version": "1.0",
@@ -673,23 +677,24 @@ def refresh(con, args, src, limits, bbox, zooms):
         return email.utils.format_datetime(
             datetime.datetime(base.year, base.month, base.day, tzinfo=datetime.timezone.utc))
 
-    # Tiles an earlier refresh failed on. Each is asked from the baseline of the
-    # sweep it first failed in, not this one's: from the newer date, an edition
-    # reseded in between answers 304 and is never fetched. One date covers them
-    # all, the oldest any of them still needs. It is read only while such rows
-    # exist, because --repair empties the table without knowing the date is
-    # there; rows with no date predate it, from when a failure held `downloaded`
-    # back, so that is their date. Rows for tiles the archive lacks are
-    # --repair's to fetch whole: refresh re-checks only what is held.
-    held_errors = ("SELECT e.z, e.x, e.y FROM _errors e JOIN tiles t "
-                   "ON t.zoom_level = e.z AND t.tile_column = e.x "
-                   "AND t.tile_row = (1 << e.z) - 1 - e.y")
-    carried = set(con.execute(held_errors))
-    carried_since = (get_meta(con, "refresh_errors_since") or since) if carried else since
-    ims, carried_ims = ims_after(since), ims_after(carried_since)
+    # Tiles an earlier refresh failed on, each asked from the baseline of the
+    # sweep it first failed in rather than this one's: from the newer date, an
+    # edition reseded in between answers 304 and is never fetched. The date is
+    # per row so that each tile pins only itself; one date for all of them
+    # stays at the first failure's for as long as any tile keeps failing, which
+    # in a sweep this size is every month. A row with no date predates the
+    # column, from when a failure held `downloaded` back, so that is its date.
+    # Rows for tiles the archive lacks are --repair's to fetch whole: refresh
+    # re-checks only what is held.
+    carried = {(z, x, y): day or since for z, x, y, day in con.execute(
+        "SELECT e.z, e.x, e.y, e.since FROM _errors e JOIN tiles t "
+        "ON t.zoom_level = e.z AND t.tile_column = e.x "
+        "AND t.tile_row = (1 << e.z) - 1 - e.y")}
+    ims = {day: ims_after(day) for day in {since, *carried.values()}}
     print(f"refresh: checking for editions newer than {since} ...")
     if carried:
-        print(f"  and {len(carried):,} tiles that failed before, from {carried_since}")
+        print(f"  and {len(carried):,} tiles that failed before, "
+              f"from {min(carried.values())} at the oldest")
     updated = removed = checked = errors = 0
     for z in zooms:
         # The tiles the archive already holds, not the download's descent. The
@@ -706,7 +711,7 @@ def refresh(con, args, src, limits, bbox, zooms):
         with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
             results = list(pool.map(
                 lambda c: fetch(src, z, c[0], c[1],
-                                carried_ims if (z, c[0], c[1]) in carried else ims),
+                                ims[carried.get((z, c[0], c[1]), since)]),
                 cands))
         for x, y, status, data in results:
             checked += 1
@@ -729,11 +734,13 @@ def refresh(con, args, src, limits, bbox, zooms):
                 # failure, and carries every tile to the next run as failed.
                 pass
             else:
-                # a tile whose new edition failed to transfer: recorded so the
-                # next refresh asks it from before this sweep, and --repair can
-                # replay it
-                con.execute("INSERT OR IGNORE INTO _errors (z, x, y) VALUES (?,?,?)",
-                            (z, x, y))
+                # a tile whose new edition failed to transfer: recorded with
+                # the date it was asked from, so the next refresh asks the same
+                # question after `downloaded` has moved on, and --repair can
+                # replay it. Written out even for a row that had no date: from
+                # now on, the fallback to `downloaded` would be too new.
+                con.execute("INSERT OR REPLACE INTO _errors (z, x, y, since) "
+                            "VALUES (?,?,?,?)", (z, x, y, carried.get((z, x, y), since)))
                 errors += 1
                 continue
             if (z, x, y) in carried:
@@ -757,13 +764,10 @@ def refresh(con, args, src, limits, bbox, zooms):
     # thousands of tiles always has a few transient ones, and holding the date
     # for them re-transfers everything reseded since, at a cost that grows every
     # month. They stay in _errors with the date to re-check them from instead.
-    if con.execute(f"SELECT EXISTS ({held_errors})").fetchone()[0]:
-        set_meta(con, "refresh_errors_since", carried_since)
-    else:
-        con.execute("DELETE FROM metadata WHERE name='refresh_errors_since'")
     if errors:
         print(f"refresh: {errors:,} tiles failed after retries and are recorded in "
-              f"_errors; the next refresh re-checks them from {carried_since}")
+              f"_errors; the next refresh re-checks them from the date before "
+              f"they failed")
     set_meta(con, "downloaded", datetime.date.today().isoformat())
     con.commit()
     con.close()
