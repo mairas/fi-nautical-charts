@@ -174,7 +174,8 @@ The `public` suffix marks the openly-licensed subset of each product.
 Failed tiles are recorded in an `_errors` table and retried automatically —
 after each zoom during a download, and at the start of any resumed run. If a
 run finished before error tracking existed, `--repair` re-derives the expected
-tiles and re-fetches whatever is missing from the archive.
+tiles and re-fetches whatever is missing from the archive. A stored tile that a
+`--refresh` failed to re-check is left to the next `--refresh`.
 
 ## Stripping the off-sheet fill
 

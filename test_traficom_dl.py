@@ -350,6 +350,181 @@ def test_an_errors_table_from_before_dates_is_brought_forward(
     assert carried_dates(archive) == {(8, 147, 73): "2026-09-01"}
 
 
+def replay(monkeypatch, con, answer, asked=None):
+    """Run the `_errors` replay that --repair and a resumed download start with."""
+    def fetch(src, z, x, y, ims=None):
+        if asked is not None:
+            asked.append((z, x, y))
+        return (x, y, answer, b"new")
+
+    monkeypatch.setattr(traficom_dl, "fetch", fetch)
+    src = traficom_dl.parse_source("wmts", "Yleiskartat 250k public")
+    traficom_dl.init_db(con, src, "full")
+    return traficom_dl.retry_errors(con, src, concurrency=1)
+
+
+@pytest.mark.parametrize("answer", ["ok", "empty"])
+def test_a_replay_leaves_a_held_tile_to_the_next_refresh(
+        monkeypatch, archive, answer):
+    """A row for a tile the archive holds is one a refresh failed on, and the
+    only record that the tile may be stale. Refresh re-checks it from its date;
+    a replay that cleared the row would lose that date."""
+    con = make_archive(archive, [(8, 147, 73)], downloaded="2026-11-01")
+    carry(con, [(8, 147, 73)], since="2026-09-01")
+    asked = []
+    recovered = replay(monkeypatch, con, answer, asked)
+
+    assert (recovered, asked) == (0, [])
+    assert carried_dates(archive) == {(8, 147, 73): "2026-09-01"}
+    con = sqlite3.connect(archive)
+    assert con.execute("SELECT tile_data FROM tiles").fetchall() == [(b"tile",)]
+
+
+def test_a_repair_fetches_what_is_absent_and_keeps_carried_tiles(
+        monkeypatch, archive, capsys):
+    """The same column and row is held at one zoom and absent at the next, so a
+    match that ignored the zoom would skip the absent tile."""
+    con = make_archive(archive, [(8, 147, 73)], downloaded="2026-11-01")
+    carry(con, [(8, 147, 73)], since="2026-09-01")
+    asked = []
+
+    def fetch(src, z, x, y, ims=None):
+        asked.append((z, x, y))
+        return (x, y, "ok", b"new")
+
+    monkeypatch.setattr(traficom_dl, "fetch", fetch)
+    src = traficom_dl.parse_source("wmts", "Yleiskartat 250k public")
+    traficom_dl.init_db(con, src, "full")
+    args = argparse.Namespace(mode="full", full_until=None, concurrency=1)
+    only = (147, 147, 73, 73)
+    traficom_dl.repair(con, args, src, {8: only, 9: only}, None, [8, 9])
+
+    assert asked == [(9, 147, 73)]
+    assert carried_dates(archive) == {(8, 147, 73): "2026-09-01"}
+    out = capsys.readouterr().out
+    assert "recovered 1, 2 stored, 0 still failing" in out
+    assert "1 stored tiles" in out and "--refresh" in out
+
+
+def test_a_replayed_tile_the_archive_lacks_is_recovered(monkeypatch, archive):
+    """The rows the download modes and --repair record themselves: tiles that
+    never arrived. Fetched whole, as they always were."""
+    con = make_archive(archive, [], downloaded="2026-11-01")
+    carry(con, [(8, 147, 73)])
+    recovered = replay(monkeypatch, con, "ok")
+
+    assert recovered == 1
+    assert errors_in(archive) == []
+    con = sqlite3.connect(archive)
+    assert con.execute("SELECT zoom_level, tile_column, tile_row, tile_data "
+                       "FROM tiles").fetchall() == [(8, 147, 255 - 73, b"new")]
+
+
+@pytest.mark.parametrize("answer, left", [("empty", []), ("err", [(8, 147, 73)])])
+def test_a_replayed_missing_tile_leaves_the_list_only_when_answered(
+        monkeypatch, archive, answer, left):
+    con = make_archive(archive, [], downloaded="2026-11-01")
+    carry(con, [(8, 147, 73)])
+
+    assert replay(monkeypatch, con, answer) == 0
+    assert errors_in(archive) == left
+
+
+def download(monkeypatch, archive, fetch, *options):
+    """A command-line run over tile 147/73 at z8 and its first child at z9."""
+    monkeypatch.setattr(traficom_dl, "fetch", fetch)
+    monkeypatch.setattr(traficom_dl, "_editions", {"newest": None, "oldest": None})
+    limits = {8: (147, 147, 73, 73), 9: (294, 294, 146, 146)}
+    monkeypatch.setattr(traficom_dl, "parse_limits", lambda layer: limits)
+    monkeypatch.setattr(traficom_dl, "bbox_limits", lambda *a: limits)
+    monkeypatch.setattr(traficom_dl, "build_coverage", lambda *a: {(147, 73)})
+    traficom_dl.run(traficom_dl.build_parser().parse_args(
+        ["--out", str(archive), "--concurrency", "1", *options]))
+
+
+ENC = ("--source", "wms", "--mode", "coverage", "--coverage-zoom", "8",
+       "--minzoom", "8", "--maxzoom", "9")
+
+
+def test_a_coverage_download_finishes_once_a_failing_tile_answers(
+        monkeypatch, tmp_path, capsys):
+    """The tile fails the first run and the second run's startup retry, then
+    answers when the zoom asks for it. A row left behind for it would stop
+    every later run at this zoom, and no refresh can clear it: the ENC source
+    has none."""
+    archive = tmp_path / "enc.mbtiles"
+    asked = []
+
+    def fetch(src, z, x, y, ims=None):
+        asked.append((z, x, y))
+        return (x, y, "err" if len(asked) <= 6 else "ok", b"new")
+
+    download(monkeypatch, archive, fetch, *ENC)
+    assert "INCOMPLETE" in capsys.readouterr().out
+    download(monkeypatch, archive, fetch, *ENC)
+
+    assert asked == [(8, 147, 73)] * 7 + [(9, 294, 146)]
+    assert "unrecovered errors 0" in capsys.readouterr().out
+
+
+def test_a_coverage_archive_with_a_row_for_a_stored_tile_can_finish(
+        monkeypatch, tmp_path, capsys):
+    """The row can be older than the tile, from a run that failed on it before
+    another run stored it."""
+    archive = tmp_path / "enc.mbtiles"
+    con = make_archive(archive, [(8, 147, 73)])
+    carry(con, [(8, 147, 73)])
+    con.close()
+    asked = []
+
+    def fetch(src, z, x, y, ims=None):
+        asked.append((z, x, y))
+        return (x, y, "ok", b"new")
+
+    download(monkeypatch, archive, fetch, *ENC)
+
+    assert asked == [(9, 294, 146)]
+    assert "unrecovered errors 0" in capsys.readouterr().out
+
+
+def test_a_full_download_clears_a_failed_tile_it_goes_on_to_store(
+        monkeypatch, archive):
+    con = make_archive(archive, [])
+    carry(con, [(8, 147, 73)])
+    con.close()
+    asked = []
+
+    def fetch(src, z, x, y, ims=None):
+        asked.append((z, x, y))
+        # the startup retry asks three times before the zoom does
+        return (x, y, "err" if len(asked) <= 3 else "ok", b"new")
+
+    download(monkeypatch, archive, fetch, "--layer", "Yleiskartat 250k public",
+             "--mode", "full", "--maxzoom", "8")
+
+    assert asked == [(8, 147, 73)] * 4
+    # a finished run with nothing left on the list drops it
+    tables = sqlite3.connect(archive).execute(
+        "SELECT name FROM sqlite_master WHERE name='_errors'").fetchall()
+    assert tables == []
+
+
+def test_a_full_download_does_not_count_carried_tiles_as_its_errors(
+        monkeypatch, archive, capsys):
+    con = make_archive(archive, [(8, 147, 73)], downloaded="2026-11-01")
+    carry(con, [(8, 147, 73)], since="2026-09-01")
+    con.close()
+
+    download(monkeypatch, archive,
+             lambda src, z, x, y, ims=None: (x, y, "ok", b"new"),
+             "--layer", "Yleiskartat 250k public", "--mode", "full")
+
+    out = capsys.readouterr().out
+    assert "requested 1, stored 2, empty 0, unrecovered errors 0" in out
+    assert "1 stored tiles" in out and "--refresh" in out
+    assert carried_dates(archive) == {(8, 147, 73): "2026-09-01"}
+
+
 def test_a_reseded_tile_is_stored_and_counted(monkeypatch, archive):
     con = make_archive(archive, [(8, 147, 73)])
     counts = run_refresh(monkeypatch, con, {(147, 73): "ok"})

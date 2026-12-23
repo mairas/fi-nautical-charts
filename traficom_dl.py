@@ -594,11 +594,18 @@ def gen_candidates(z, limits, bbox, frontier, mode, full_until):
     return cands, rect
 
 
+# Matches an _errors row to the stored tile. MBTiles rows count from the south.
+HELD = ("EXISTS (SELECT 1 FROM tiles t WHERE t.zoom_level = _errors.z "
+        "AND t.tile_column = _errors.x AND t.tile_row = (1 << _errors.z) - 1 - _errors.y)")
+
+
 def retry_errors(con, src, concurrency, rounds=3):
-    """Re-fetch tiles recorded in _errors; store recoveries, drop resolved ones."""
+    """Re-fetch the tiles in _errors that the archive lacks; store recoveries,
+    drop resolved ones. A row for a held tile is one a refresh failed on, and
+    carries the date the next refresh has to re-check it from."""
     recovered = 0
     for _ in range(rounds):
-        errs = con.execute("SELECT z, x, y FROM _errors").fetchall()
+        errs = con.execute(f"SELECT z, x, y FROM _errors WHERE NOT {HELD}").fetchall()
         if not errs:
             break
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
@@ -614,6 +621,16 @@ def retry_errors(con, src, concurrency, rounds=3):
                 recovered += 1
         con.commit()
     return recovered
+
+
+def count_held(con):
+    return con.execute(f"SELECT count(*) FROM _errors WHERE {HELD}").fetchone()[0]
+
+
+def report_held(held):
+    if held:
+        print(f"  {held:,} stored tiles that a refresh failed on are left for the "
+              f"next --refresh")
 
 
 def repair(con, args, src, limits, bbox, zooms):
@@ -653,6 +670,7 @@ def repair(con, args, src, limits, bbox, zooms):
             print(f"  z{z}: {len(absent):,} absent -> recovered {rec}")
         frontier = data_tiles_at(con, z)
     remaining = con.execute("SELECT count(*) FROM _errors").fetchone()[0]
+    held = count_held(con)
     if remaining == 0:
         con.execute("DROP TABLE IF EXISTS _fetched")
         con.execute("DROP TABLE IF EXISTS _errors")
@@ -660,7 +678,9 @@ def repair(con, args, src, limits, bbox, zooms):
     stored = con.execute("SELECT count(*) FROM tiles").fetchone()[0]
     con.commit()
     con.close()
-    print(f"repair done: recovered {total}, {stored:,} stored, {remaining} still failing")
+    print(f"repair done: recovered {total}, {stored:,} stored, "
+          f"{remaining - held} still failing")
+    report_held(held)
 
 
 def refresh(con, args, src, limits, bbox, zooms):
@@ -736,9 +756,9 @@ def refresh(con, args, src, limits, bbox, zooms):
             else:
                 # a tile whose new edition failed to transfer: recorded with
                 # the date it was asked from, so the next refresh asks the same
-                # question after `downloaded` has moved on, and --repair can
-                # replay it. Written out even for a row that had no date: from
-                # now on, the fallback to `downloaded` would be too new.
+                # question after `downloaded` has moved on. Written out even
+                # for a row that had no date: from now on, the fallback to
+                # `downloaded` would be too new.
                 con.execute("INSERT OR REPLACE INTO _errors (z, x, y, since) "
                             "VALUES (?,?,?,?)", (z, x, y, carried.get((z, x, y), since)))
                 errors += 1
@@ -1021,6 +1041,8 @@ def coverage_descent(con, args, src, limits, bbox, zooms):
                         continue
                     con.execute("INSERT OR IGNORE INTO _fetched (z, x, y) VALUES (?,?,?)",
                                 (z, x, y))
+                    # an earlier run may have recorded it as failed
+                    con.execute("DELETE FROM _errors WHERE z=? AND x=? AND y=?", (z, x, y))
                     if status == "ok":
                         store_tile(con, z, x, y, data)
                 flush_editions(con)
@@ -1116,6 +1138,12 @@ def run(args):
 
     con = sqlite3.connect(args.out)
     init_db(con, src, args.mode)
+    if not src["conditional"]:
+        # A held tile's row waits for a refresh, which this source does not
+        # have. The tile was stored after it failed, so nothing is left to do,
+        # and coverage mode would take the row for a zoom it has not finished.
+        con.execute(f"DELETE FROM _errors WHERE {HELD}")
+        con.commit()
 
     if args.repair:
         if get_meta(con, "coverage_key") and args.mode != "coverage":
@@ -1176,6 +1204,8 @@ def run(args):
                         continue
                     con.execute("INSERT OR IGNORE INTO _fetched (z, x, y) VALUES (?,?,?)",
                                 (z, x, y))
+                    # an earlier run may have recorded it as failed
+                    con.execute("DELETE FROM _errors WHERE z=? AND x=? AND y=?", (z, x, y))
                     if status == "ok":
                         store_tile(con, z, x, y, data)
                 flush_editions(con)
@@ -1208,6 +1238,7 @@ def run(args):
     con.commit()
 
     remaining = con.execute("SELECT count(*) FROM _errors").fetchone()[0]
+    held = count_held(con)
     if remaining == 0 and start_idx == 0:
         con.execute("DROP TABLE IF EXISTS _fetched")
         con.execute("DROP TABLE IF EXISTS _errors")
@@ -1217,7 +1248,8 @@ def run(args):
     con.close()
     saved = (1 - totals["req"] / rect_total) * 100 if rect_total else 0
     print(f"\n{src['layer']} [{args.mode}]: requested {totals['req']:,}, "
-          f"stored {stored:,}, empty {totals['empty']:,}, unrecovered errors {remaining:,}")
+          f"stored {stored:,}, empty {totals['empty']:,}, unrecovered errors {remaining - held:,}")
+    report_held(held)
     print(f"  full-limits rectangle would be {rect_total:,} requests "
           f"-> descent saved {saved:.1f}%")
     print(f"  wrote {args.out}")
