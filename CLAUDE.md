@@ -89,6 +89,11 @@ directory.
 whole tree including scratch files. Add a new test file to that list or it will
 not run.
 
+**Warning and continuing is a silent success under a schedule.** The pipeline
+runs unattended, and a path that prints to stderr and carries on reports the same
+exit status as a clean run. Avoid adding one, and never let a run finish 0 having
+done nothing.
+
 ## Testing
 
 Test behaviour, not implementation. Write the failing test first for anything
@@ -132,7 +137,9 @@ it cost. Never write what changed or why it changed: write for a reader who neve
 saw the diff. A comment that only restates the code should not exist.
 
 Documentation describes current state. No development history, no
-implementation-status language, no "we used to".
+implementation-status language, no "we used to". The evidence behind a rule is
+not history: "an upload once truncated three of five files" is what stops the
+rule being optimised away as fussiness, so keep it.
 
 ## Working in the open
 
@@ -142,7 +149,9 @@ Infrastructure detail leaks through *reasoning*, not through carelessness with
 secrets — host names and service inventories get written down because they are
 the honest justification for a design decision. Express the constraint as a
 property of the work instead: "the build host is modest and shared with unrelated
-services" carries the whole consequence without naming anything.
+services" carries the whole consequence without naming anything. Naming public
+software the project works with, such as Signal K, Traficom or systemd, discloses
+nothing.
 
 **Editing does not remove it.** GitHub keeps every revision of an issue, PR or
 comment body and serves the diff. A comment can be deleted and reposted, which
