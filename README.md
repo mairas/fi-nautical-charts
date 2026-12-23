@@ -174,7 +174,8 @@ The `public` suffix marks the openly-licensed subset of each product.
 Failed tiles are recorded in an `_errors` table and retried automatically —
 after each zoom during a download, and at the start of any resumed run. If a
 run finished before error tracking existed, `--repair` re-derives the expected
-tiles and re-fetches whatever is missing from the archive.
+tiles and re-fetches whatever is missing from the archive. A stored tile that a
+`--refresh` failed to re-check is left to the next `--refresh`.
 
 ## Stripping the off-sheet fill
 
@@ -494,8 +495,10 @@ Keep a set current without re-downloading it:
 
 `refresh` walks the existing coverage with `If-Modified-Since` = the day after
 the last download: unchanged tiles return 304 (cheap), only reseded tiles
-transfer data. New chart *areas* (coverage that didn't exist before) need a
-fresh `dl` run.
+transfer data. A tile that fails stays in `_errors` and the next refresh asks it
+from the date before it failed, so a few failures do not hold the whole
+archive's baseline back. New chart *areas* (coverage that didn't exist before)
+need a fresh `dl` run.
 
 Files are named `<country>-<layer>-<newest-edition-date>.mbtiles`.
 

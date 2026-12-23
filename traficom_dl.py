@@ -321,7 +321,13 @@ def finish_run(con):
     """What only a finished run can state about the archive."""
     stamp_zoom_range(con)
     flush_editions(con)
-    set_meta(con, "downloaded", datetime.date.today().isoformat())
+    # The refresh baseline. Only the first download to finish sets it: a later
+    # run re-checks no tile it already holds (coverage and full skip them, mask
+    # and fill keep what is stored), so after that only refresh moves it. A
+    # first download resumed on a later day fetched its earlier tiles before
+    # the date set here.
+    if not get_meta(con, "downloaded"):
+        set_meta(con, "downloaded", datetime.date.today().isoformat())
 
 
 def parse_limits(layer):
@@ -500,7 +506,11 @@ def init_db(con, src, mode):
     con.execute("CREATE TABLE IF NOT EXISTS _fetched "
                 "(z INTEGER, x INTEGER, y INTEGER, PRIMARY KEY (z, x, y))")
     con.execute("CREATE TABLE IF NOT EXISTS _errors "
-                "(z INTEGER, x INTEGER, y INTEGER, PRIMARY KEY (z, x, y))")
+                "(z INTEGER, x INTEGER, y INTEGER, since TEXT, PRIMARY KEY (z, x, y))")
+    # `since` is the date refresh re-checks a failed tile from. Archives that
+    # recorded failures before it existed have the table without it.
+    if "since" not in {c[1] for c in con.execute("PRAGMA table_info(_errors)")}:
+        con.execute("ALTER TABLE _errors ADD COLUMN since TEXT")
     con.execute("CREATE TABLE IF NOT EXISTS _coverage "
                 "(x INTEGER, y INTEGER, PRIMARY KEY (x, y))")
     for k, v in {"name": layer, "format": "png", "version": "1.0",
@@ -590,11 +600,18 @@ def gen_candidates(z, limits, bbox, frontier, mode, full_until):
     return cands, rect
 
 
+# Matches an _errors row to the stored tile. MBTiles rows count from the south.
+HELD = ("EXISTS (SELECT 1 FROM tiles t WHERE t.zoom_level = _errors.z "
+        "AND t.tile_column = _errors.x AND t.tile_row = (1 << _errors.z) - 1 - _errors.y)")
+
+
 def retry_errors(con, src, concurrency, rounds=3):
-    """Re-fetch tiles recorded in _errors; store recoveries, drop resolved ones."""
+    """Re-fetch the tiles in _errors that the archive lacks; store recoveries,
+    drop resolved ones. A row for a held tile is one a refresh failed on, and
+    carries the date the next refresh has to re-check it from."""
     recovered = 0
     for _ in range(rounds):
-        errs = con.execute("SELECT z, x, y FROM _errors").fetchall()
+        errs = con.execute(f"SELECT z, x, y FROM _errors WHERE NOT {HELD}").fetchall()
         if not errs:
             break
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
@@ -610,6 +627,16 @@ def retry_errors(con, src, concurrency, rounds=3):
                 recovered += 1
         con.commit()
     return recovered
+
+
+def count_held(con):
+    return con.execute(f"SELECT count(*) FROM _errors WHERE {HELD}").fetchone()[0]
+
+
+def report_held(held):
+    if held:
+        print(f"  {held:,} stored tiles that a refresh failed on are left for the "
+              f"next --refresh")
 
 
 def repair(con, args, src, limits, bbox, zooms):
@@ -649,6 +676,7 @@ def repair(con, args, src, limits, bbox, zooms):
             print(f"  z{z}: {len(absent):,} absent -> recovered {rec}")
         frontier = data_tiles_at(con, z)
     remaining = con.execute("SELECT count(*) FROM _errors").fetchone()[0]
+    held = count_held(con)
     if remaining == 0:
         con.execute("DROP TABLE IF EXISTS _fetched")
         con.execute("DROP TABLE IF EXISTS _errors")
@@ -656,7 +684,9 @@ def repair(con, args, src, limits, bbox, zooms):
     stored = con.execute("SELECT count(*) FROM tiles").fetchone()[0]
     con.commit()
     con.close()
-    print(f"repair done: recovered {total}, {stored:,} stored, {remaining} still failing")
+    print(f"repair done: recovered {total}, {stored:,} stored, "
+          f"{remaining - held} still failing")
+    report_held(held)
 
 
 def refresh(con, args, src, limits, bbox, zooms):
@@ -667,10 +697,30 @@ def refresh(con, args, src, limits, bbox, zooms):
     since = get_meta(con, "downloaded")
     if not since:
         sys.exit("no 'downloaded' date in metadata; run currency.py first")
-    base = datetime.date.fromisoformat(since) + datetime.timedelta(days=1)
-    ims = email.utils.format_datetime(
-        datetime.datetime(base.year, base.month, base.day, tzinfo=datetime.timezone.utc))
+
+    def ims_after(day):
+        base = datetime.date.fromisoformat(day) + datetime.timedelta(days=1)
+        return email.utils.format_datetime(
+            datetime.datetime(base.year, base.month, base.day, tzinfo=datetime.timezone.utc))
+
+    # Tiles an earlier refresh failed on, each asked from the baseline of the
+    # sweep it first failed in rather than this one's: from the newer date, an
+    # edition reseded in between answers 304 and is never fetched. The date is
+    # per row so that each tile pins only itself; one date for all of them
+    # stays at the first failure's for as long as any tile keeps failing, which
+    # in a sweep this size is every month. A row with no date predates the
+    # column, from when a failure held `downloaded` back, so that is its date.
+    # Rows for tiles the archive lacks are --repair's to fetch whole: refresh
+    # re-checks only what is held.
+    carried = {(z, x, y): day or since for z, x, y, day in con.execute(
+        "SELECT e.z, e.x, e.y, e.since FROM _errors e JOIN tiles t "
+        "ON t.zoom_level = e.z AND t.tile_column = e.x "
+        "AND t.tile_row = (1 << e.z) - 1 - e.y")}
+    ims = {day: ims_after(day) for day in {since, *carried.values()}}
     print(f"refresh: checking for editions newer than {since} ...")
+    if carried:
+        print(f"  and {len(carried):,} tiles that failed before, "
+              f"from {min(carried.values())} at the oldest")
     updated = removed = checked = errors = 0
     for z in zooms:
         # The tiles the archive already holds, not the download's descent. The
@@ -686,7 +736,9 @@ def refresh(con, args, src, limits, bbox, zooms):
                      if cmin <= c[0] <= cmax and rmin <= c[1] <= rmax]
         with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
             results = list(pool.map(
-                lambda c: fetch(src, z, c[0], c[1], ims), cands))
+                lambda c: fetch(src, z, c[0], c[1],
+                                ims[carried.get((z, c[0], c[1]), since)]),
+                cands))
         for x, y, status, data in results:
             checked += 1
             row = (1 << z) - 1 - y
@@ -705,15 +757,20 @@ def refresh(con, args, src, limits, bbox, zooms):
                 # without a branch of its own it falls to the failure case
                 # below -- and in a month where nothing was reseded, that is
                 # every tile: a sweep that worked perfectly reports total
-                # failure, and the watermark it should have advanced stays put.
+                # failure, and carries every tile to the next run as failed.
                 pass
             else:
-                # a tile whose new edition failed to transfer: recorded so
-                # --repair can replay it, and counted so the watermark below
-                # does not step over it
-                con.execute("INSERT OR IGNORE INTO _errors (z, x, y) VALUES (?,?,?)",
-                            (z, x, y))
+                # a tile whose new edition failed to transfer: recorded with
+                # the date it was asked from, so the next refresh asks the same
+                # question after `downloaded` has moved on. Written out even
+                # for a row that had no date: from now on, the fallback to
+                # `downloaded` would be too new.
+                con.execute("INSERT OR REPLACE INTO _errors (z, x, y, since) "
+                            "VALUES (?,?,?,?)", (z, x, y, carried.get((z, x, y), since)))
                 errors += 1
+                continue
+            if (z, x, y) in carried:
+                con.execute("DELETE FROM _errors WHERE z=? AND x=? AND y=?", (z, x, y))
         flush_editions(con)
         con.commit()
         progress = (f"  z{z:<2} checked {checked:,}  updated {updated:,}  "
@@ -727,15 +784,17 @@ def refresh(con, args, src, limits, bbox, zooms):
             print(progress, flush=True)
     if sys.stdout.isatty():
         print()
-    # only now, and only if nothing failed: refresh reads this as its
-    # If-Modified-Since baseline, so advancing it past a tile whose new edition
-    # never transferred would leave that tile stale in the archive forever
+    # Only now, after every zoom: this is the next refresh's If-Modified-Since
+    # baseline, and an interrupted run that had advanced it would skip the zooms
+    # it never reached. Failures do not hold it back. A sweep of hundreds of
+    # thousands of tiles always has a few transient ones, and holding the date
+    # for them re-transfers everything reseded since, at a cost that grows every
+    # month. They stay in _errors with the date to re-check them from instead.
     if errors:
         print(f"refresh: {errors:,} tiles failed after retries and are recorded in "
-              f"_errors; leaving the download date at {since} so the next run "
-              f"re-checks them")
-    else:
-        set_meta(con, "downloaded", datetime.date.today().isoformat())
+              f"_errors; the next refresh re-checks them from the date before "
+              f"they failed")
+    set_meta(con, "downloaded", datetime.date.today().isoformat())
     con.commit()
     con.close()
     print(f"refresh done: {updated:,} tiles updated, {removed:,} removed, "
@@ -988,6 +1047,8 @@ def coverage_descent(con, args, src, limits, bbox, zooms):
                         continue
                     con.execute("INSERT OR IGNORE INTO _fetched (z, x, y) VALUES (?,?,?)",
                                 (z, x, y))
+                    # an earlier run may have recorded it as failed
+                    con.execute("DELETE FROM _errors WHERE z=? AND x=? AND y=?", (z, x, y))
                     if status == "ok":
                         store_tile(con, z, x, y, data)
                 flush_editions(con)
@@ -1083,6 +1144,12 @@ def run(args):
 
     con = sqlite3.connect(args.out)
     init_db(con, src, args.mode)
+    if not src["conditional"]:
+        # A held tile's row waits for a refresh, which this source does not
+        # have. The tile was stored after it failed, so nothing is left to do,
+        # and coverage mode would take the row for a zoom it has not finished.
+        con.execute(f"DELETE FROM _errors WHERE {HELD}")
+        con.commit()
 
     if args.repair:
         if get_meta(con, "coverage_key") and args.mode != "coverage":
@@ -1143,6 +1210,8 @@ def run(args):
                         continue
                     con.execute("INSERT OR IGNORE INTO _fetched (z, x, y) VALUES (?,?,?)",
                                 (z, x, y))
+                    # an earlier run may have recorded it as failed
+                    con.execute("DELETE FROM _errors WHERE z=? AND x=? AND y=?", (z, x, y))
                     if status == "ok":
                         store_tile(con, z, x, y, data)
                 flush_editions(con)
@@ -1175,6 +1244,7 @@ def run(args):
     con.commit()
 
     remaining = con.execute("SELECT count(*) FROM _errors").fetchone()[0]
+    held = count_held(con)
     if remaining == 0 and start_idx == 0:
         con.execute("DROP TABLE IF EXISTS _fetched")
         con.execute("DROP TABLE IF EXISTS _errors")
@@ -1184,7 +1254,8 @@ def run(args):
     con.close()
     saved = (1 - totals["req"] / rect_total) * 100 if rect_total else 0
     print(f"\n{src['layer']} [{args.mode}]: requested {totals['req']:,}, "
-          f"stored {stored:,}, empty {totals['empty']:,}, unrecovered errors {remaining:,}")
+          f"stored {stored:,}, empty {totals['empty']:,}, unrecovered errors {remaining - held:,}")
+    report_held(held)
     print(f"  full-limits rectangle would be {rect_total:,} requests "
           f"-> descent saved {saved:.1f}%")
     print(f"  wrote {args.out}")
