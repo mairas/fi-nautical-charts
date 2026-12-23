@@ -525,6 +525,30 @@ def test_a_full_download_does_not_count_carried_tiles_as_its_errors(
     assert carried_dates(archive) == {(8, 147, 73): "2026-09-01"}
 
 
+def test_a_download_run_does_not_move_an_existing_watermark(monkeypatch, archive):
+    """No download mode re-checks a tile the archive already holds -- coverage
+    and full skip them, mask and fill keep what is stored -- so the end of a
+    download run is not a date any held tile was checked on. Stamped as the
+    refresh baseline, it would carry a tile reseded since the last refresh past
+    its edition unseen."""
+    monkeypatch.setattr(traficom_dl, "_editions", {"newest": None, "oldest": None})
+    con = make_archive(archive, [(8, 147, 73)], downloaded="2026-11-01")
+    traficom_dl.finish_run(con)
+    con.commit()
+
+    assert traficom_dl.get_meta(con, "downloaded") == "2026-11-01"
+
+
+def test_a_first_download_stamps_the_watermark(monkeypatch, archive):
+    monkeypatch.setattr(traficom_dl, "_editions", {"newest": None, "oldest": None})
+    con = make_archive(archive, [(8, 147, 73)])
+    con.execute("DELETE FROM metadata WHERE name='downloaded'")
+    traficom_dl.finish_run(con)
+    con.commit()
+
+    assert traficom_dl.get_meta(con, "downloaded") == datetime.date.today().isoformat()
+
+
 def test_a_reseded_tile_is_stored_and_counted(monkeypatch, archive):
     con = make_archive(archive, [(8, 147, 73)])
     counts = run_refresh(monkeypatch, con, {(147, 73): "ok"})
